@@ -866,6 +866,105 @@ struct StatementContext<'a> {
     result_struct: Option<&'a str>,
 }
 
+/// Whether `block` (or any block nested within it) contains an [`Emit`]
+/// statement whose range covers `handle`. Used to decide where a loop's
+/// `break_if` condition value is defined (see `Writer::loop_break_snapshots`).
+///
+/// [`Emit`]: crate::Statement::Emit
+/// Whether evaluating `cond` must wait until the loop's `continuing` block
+/// has executed: true iff `cond`'s expression tree contains a state-reading
+/// sub-expression (a [`Load`] or similar) that is emitted within
+/// `continuing`. Such conditions (WGSL's `continuing { ...; break if c; }`
+/// form) read state the continuing statements just wrote, so they are
+/// rendered in place after them. All other conditions have their value fixed
+/// by the time the loop body finishes and are captured there instead — see
+/// `Writer::loop_break_snapshots`.
+///
+/// [`Load`]: crate::Expression::Load
+fn break_if_depends_on_continuing(
+    func: &crate::Function,
+    continuing: &crate::Block,
+    cond: Handle<crate::Expression>,
+) -> bool {
+    use crate::Expression as Ex;
+    let mut stack = vec![cond];
+    let mut seen = FastHashSet::default();
+    while let Some(handle) = stack.pop() {
+        if !seen.insert(handle) {
+            continue;
+        }
+        let stateful = matches!(
+            func.expressions[handle],
+            Ex::Load { .. }
+                | Ex::ImageSample { .. }
+                | Ex::ImageLoad { .. }
+                | Ex::RayQueryVertexPositions { .. }
+                | Ex::RayQueryGetIntersection { .. }
+        );
+        if stateful && block_emits_expression(continuing, handle) {
+            return true;
+        }
+        match func.expressions[handle] {
+            Ex::Access { base, index } => {
+                stack.push(base);
+                stack.push(index);
+            }
+            Ex::AccessIndex { base, .. } => stack.push(base),
+            Ex::Splat { value, .. } => stack.push(value),
+            Ex::Swizzle { vector, .. } => stack.push(vector),
+            Ex::Compose { ref components, .. } => stack.extend(components.iter().copied()),
+            Ex::Load { pointer } => stack.push(pointer),
+            Ex::Unary { expr, .. } | Ex::Derivative { expr, .. } | Ex::As { expr, .. } => {
+                stack.push(expr)
+            }
+            Ex::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Ex::Select {
+                condition,
+                accept,
+                reject,
+            } => {
+                stack.push(condition);
+                stack.push(accept);
+                stack.push(reject);
+            }
+            Ex::Relational { argument, .. } => stack.push(argument),
+            Ex::Math {
+                arg, arg1, arg2, arg3, ..
+            } => {
+                stack.push(arg);
+                stack.extend([arg1, arg2, arg3].into_iter().flatten());
+            }
+            Ex::ArrayLength(expr) => stack.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_emits_expression(block: &crate::Block, handle: Handle<crate::Expression>) -> bool {
+    block.iter().any(|stmt| match *stmt {
+        crate::Statement::Emit(ref range) => range.clone().any(|h| h == handle),
+        crate::Statement::Block(ref b) => block_emits_expression(b, handle),
+        crate::Statement::If {
+            ref accept,
+            ref reject,
+            ..
+        } => block_emits_expression(accept, handle) || block_emits_expression(reject, handle),
+        crate::Statement::Switch { ref cases, .. } => cases
+            .iter()
+            .any(|case| block_emits_expression(&case.body, handle)),
+        crate::Statement::Loop {
+            ref body,
+            ref continuing,
+            ..
+        } => block_emits_expression(body, handle) || block_emits_expression(continuing, handle),
+        _ => false,
+    })
+}
+
 impl<W: Write> Writer<W> {
     /// Creates a new `Writer` instance.
     pub fn new(out: W) -> Self {
@@ -3849,7 +3948,15 @@ impl<W: Write> Writer<W> {
                     // of the break-if condition in the body; the hoisted
                     // continuing block tests the captured value instead of
                     // re-evaluating the expression after its operands moved.
-                    let break_snap = break_if.map(|cond| (self.namer.call("loop_break"), cond));
+                    let break_snap = break_if
+                        .filter(|&cond| {
+                            !break_if_depends_on_continuing(
+                                context.expression.function,
+                                continuing,
+                                cond,
+                            )
+                        })
+                        .map(|cond| (self.namer.call("loop_break"), cond));
 
                     if let Some((ref decl, _)) = force_loop_bound_statements {
                         writeln!(self.out, "{decl}")?;
@@ -3872,6 +3979,12 @@ impl<W: Write> Writer<W> {
                         self.put_block(lcontinuing, continuing, context)?;
                         if let Some((ref snap, _)) = break_snap {
                             writeln!(self.out, "{lcontinuing}if ({snap}) {{")?;
+                            writeln!(self.out, "{}break;", lcontinuing.next())?;
+                            writeln!(self.out, "{lcontinuing}}}")?;
+                        } else if let Some(condition) = break_if {
+                            write!(self.out, "{lcontinuing}if (")?;
+                            self.put_expression(condition, &context.expression, true)?;
+                            writeln!(self.out, ") {{")?;
                             writeln!(self.out, "{}break;", lcontinuing.next())?;
                             writeln!(self.out, "{lcontinuing}}}")?;
                         }
