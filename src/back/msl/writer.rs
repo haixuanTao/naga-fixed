@@ -3994,8 +3994,19 @@ impl<W: Write> Writer<W> {
                     self.loop_break_snapshots.push(break_snap.clone());
                     self.put_block(level.next(), body, context)?;
                     self.loop_break_snapshots.pop();
-                    // Body fall-through implicitly continues: snapshot here too.
-                    if let Some((ref snap, cond)) = break_snap {
+                    // Body fall-through implicitly continues: snapshot here
+                    // too (unless the body always exits through a jump, which
+                    // would leave this statement unreachable).
+                    let body_falls_through = !matches!(
+                        body.last(),
+                        Some(
+                            &crate::Statement::Continue
+                                | &crate::Statement::Break
+                                | &crate::Statement::Return { .. }
+                                | &crate::Statement::Kill
+                        )
+                    );
+                    if let Some((ref snap, cond)) = break_snap.filter(|_| body_falls_through) {
                         write!(self.out, "{}{snap} = ", level.next())?;
                         self.put_expression(cond, &context.expression, true)?;
                         writeln!(self.out, ";")?;
